@@ -75,14 +75,16 @@ uniform float DepthMultiplier<
 	ui_category = "General";
 	ui_tooltip = "This setting is for adjusting how much of the removal is depth based, or if\n"
 				"negative values are set, it will actually add fog to the scene. 0 means it is\n"
-				"unaffected by depth.";
+				"unaffected by depth. If game has no depth, set to 0 and disable Ignore Sky to\n"
+				"increase performance.";
 	ui_min = -1; ui_max = 1;
 	ui_step = 0.001;
 > = 0.175;
 
 uniform bool IgnoreSky<
 	ui_label = "Ignore Sky";
-	ui_tooltip = "May cause an abrubt transition at the horizon.";
+	ui_tooltip = "May cause an abrupt transition at the horizon.\n"
+				 "If the game has no depth, disable this and set depth to 0 to increase performance.";
 > = 0;
 
 uniform int Debug <
@@ -93,19 +95,25 @@ ui_category = "Debug";
 > = 0;
 
 texture BackBuffer : COLOR;
-texture Mean <Pooled = true;> {Width = RENDER_WIDTH; Height = RENDER_HEIGHT; Format = R16f; MipLevels = MAX_MIP;};
-texture Variance <Pooled = true;> {Width = RENDER_WIDTH; Height = RENDER_HEIGHT; Format = R16f; MipLevels = MAX_MIP;};
-texture MeanAndVariance <Pooled = true;> {Width = RENDER_WIDTH; Height = RENDER_HEIGHT; Format = RG16f;};
+texture DarkChannelTex <Pooled = true;> {Width = RENDER_WIDTH; Height = RENDER_HEIGHT; Format = R8;};
+texture MeanVarianceMips <Pooled = true;> {Width = RENDER_WIDTH; Height = RENDER_HEIGHT; Format = RG8; MipLevels = MAX_MIP;};
+texture MeanAndVariance <Pooled = true;> {Width = RENDER_WIDTH; Height = RENDER_HEIGHT; Format = RG8;};
 texture Maximum0 <Pooled = true;> {Width = RENDER_WIDTH; Height = RENDER_HEIGHT; Format = R8;};
 texture Maximum <Pooled = true;> {Width = RENDER_WIDTH; Height = RENDER_HEIGHT; Format = R8; MipLevels = MAX_MIP;};
 
 sampler sBackBuffer {Texture = BackBuffer;};
-sampler sMean {Texture = Mean;};
-sampler sVariance {Texture = Variance;};
+sampler sDarkChannel {Texture = DarkChannelTex;};
+sampler sMeanVarianceMips {Texture = MeanVarianceMips;};
 sampler sMaximum {Texture = Maximum;};
 sampler sMeanAndVariance {Texture = MeanAndVariance;};
 sampler sMaximum0 {Texture = Maximum0;};
 
+
+void DarkChannelPS(float4 vpos : SV_POSITION, float2 texcoord : TEXCOORD, out float darkChannel : SV_TARGET0)
+{
+	float3 color = tex2D(sBackBuffer, texcoord).rgb;
+	darkChannel = min(min(color.r, color.g), color.b);
+}
 
 void MeanAndVariancePS0(float4 vpos : SV_POSITION, float2 texcoord : TEXCOORD, out float2 meanAndVariance : SV_TARGET0, out float maximum : SV_TARGET1)
 {
@@ -116,10 +124,8 @@ void MeanAndVariancePS0(float4 vpos : SV_POSITION, float2 texcoord : TEXCOORD, o
 	for(int i = -(WINDOW_SIZE / 2); i < ((WINDOW_SIZE + 1) / 2); i++)
 	{
 			float2 offset = float2(i * RENDER_RCP_WIDTH, 0);
-			float3 color = tex2D(sBackBuffer, texcoord + offset).rgb;
-			darkChannel = min(min(color.r, color.g), color.b);
+			darkChannel = tex2D(sDarkChannel, texcoord + offset).r;
 			float darkChannelSquared = darkChannel * darkChannel;
-			float darkChannelCubed = darkChannelSquared * darkChannel;
 			sum += darkChannel;
 			squaredSum += darkChannelSquared;
 			maximum = max(maximum, darkChannel);
@@ -129,7 +135,7 @@ void MeanAndVariancePS0(float4 vpos : SV_POSITION, float2 texcoord : TEXCOORD, o
 }
 
 
-void MeanAndVariancePS1(float4 vpos : SV_POSITION, float2 texcoord : TEXCOORD, out float mean : SV_TARGET0, out float variance : SV_TARGET1, out float maximum : SV_TARGET2)
+void MeanAndVariancePS1(float4 vpos : SV_POSITION, float2 texcoord : TEXCOORD, out float2 meanVariance : SV_TARGET0, out float maximum : SV_TARGET1)
 {
 	float2 meanAndVariance;
 	float sum = 0;
@@ -145,27 +151,34 @@ void MeanAndVariancePS1(float4 vpos : SV_POSITION, float2 texcoord : TEXCOORD, o
 	}
 	float sumSquared = sum * sum;
 	
-	mean = sum / WINDOW_SIZE_SQUARED;
-	variance = (squaredSum - ((sumSquared) / WINDOW_SIZE_SQUARED));
+	float mean = sum / WINDOW_SIZE_SQUARED;
+	float variance = (squaredSum - ((sumSquared) / WINDOW_SIZE_SQUARED));
 	variance /= WINDOW_SIZE_SQUARED;
+	meanVariance = float2(mean, variance);
 }
 
 void WienerFilterPS(float4 vpos : SV_POSITION, float2 texcoord : TEXCOORD, out float3 fogRemoved : SV_TARGET0)
 {
-	float depth = ReShade::GetLinearizedDepth(texcoord);
-	
+	float depth = 0;
+	if (IgnoreSky || abs(DepthMultiplier) > 1e-5)
+	{
+		// perf: avoid if not needed
+		depth = ReShade::GetLinearizedDepth(texcoord);
+	}
+
 	if(IgnoreSky && depth >= 1)
 	{
 		discard;
 	}
 
-	float mean = tex2D(sMean, texcoord).r;
-	float variance = tex2D(sVariance, texcoord).r;
-	float noise = tex2Dlod(sVariance, float4(texcoord, 0, MAX_MIP - 1)).r;
+	float2 meanVariance = tex2D(sMeanVarianceMips, texcoord).rg;
+	float mean = meanVariance.r;
+	float variance = meanVariance.g;
+	float noise = tex2Dlod(sMeanVarianceMips, float4(texcoord, 0, MAX_MIP - 1)).g;
 	float3 color = tex2D(sBackBuffer, texcoord).rgb;
 	float darkChannel = min(min(color.r, color.g), color.b);
 	float maximum = 0;
-	float averageGrey = tex2Dlod(sMean, float4(texcoord, 0, MAX_MIP - 1)).r;
+	float averageGrey = tex2Dlod(sMeanVarianceMips, float4(texcoord, 0, MAX_MIP - 1)).r;
 	float maxColor = max(max(color.r, color.g), color.b);
 	
 	[unroll]
@@ -235,6 +248,13 @@ technique DeHaze<ui_tooltip = "This shader attempts to remove fog from the image
 	pass
 	{
 		VertexShader = PostProcessVS;
+		PixelShader = DarkChannelPS;
+		RenderTarget0 = DarkChannelTex;
+	}
+
+	pass
+	{
+		VertexShader = PostProcessVS;
 		PixelShader = MeanAndVariancePS0;
 		RenderTarget0 = MeanAndVariance;
 		RenderTarget1 = Maximum0;
@@ -244,9 +264,8 @@ technique DeHaze<ui_tooltip = "This shader attempts to remove fog from the image
 	{
 		VertexShader = PostProcessVS;
 		PixelShader = MeanAndVariancePS1;
-		RenderTarget0 = Mean;
-		RenderTarget1 = Variance;
-		RenderTarget2 = Maximum;
+		RenderTarget0 = MeanVarianceMips;
+		RenderTarget1 = Maximum;
 	}
 	
 	pass
